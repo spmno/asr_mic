@@ -1,0 +1,11 @@
+[package]
+name = "asr_mic"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+sherpa-onnx = "1.13"
+anyhow = "1"
+cpal = "0.15"
+clap = { version = "4", features = ["derive"] }
+chrono = "0.4"

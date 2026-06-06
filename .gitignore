@@ -1,0 +1,8 @@
+/target
+.DS_Store
+.sisyphus/
+record.txt
+# Large model files
+sherpa-onnx-*/
+matcha-icefall-*/
+asr-assistant/
