@@ -11,7 +11,9 @@ use chrono::Local;
 use clap::Parser;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
-use sherpa_onnx::{DisplayManager, OnlineRecognizer, OnlineRecognizerConfig};
+use sherpa_onnx::{
+    DisplayManager, KeywordSpotter, KeywordSpotterConfig, OnlineRecognizer, OnlineRecognizerConfig,
+};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::mpsc;
@@ -23,6 +25,15 @@ const DECODER: &str =
 const JOINER: &str =
     "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20/joiner-epoch-99-avg-1.onnx";
 const TOKENS: &str = "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20/tokens.txt";
+
+const KWS_ENCODER: &str =
+    "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01-mobile/encoder-epoch-12-avg-2-chunk-16-left-64.onnx";
+const KWS_DECODER: &str =
+    "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01-mobile/decoder-epoch-12-avg-2-chunk-16-left-64.onnx";
+const KWS_JOINER: &str =
+    "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01-mobile/joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx";
+const KWS_TOKENS: &str = "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01-mobile/tokens.txt";
+const KWS_KEYWORDS: &str = "kws_keywords.txt";
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -38,6 +49,21 @@ struct Args {
 
     #[arg(long, default_value = TOKENS)]
     tokens: String,
+
+    #[arg(long, default_value = KWS_ENCODER)]
+    kws_encoder: String,
+
+    #[arg(long, default_value = KWS_DECODER)]
+    kws_decoder: String,
+
+    #[arg(long, default_value = KWS_JOINER)]
+    kws_joiner: String,
+
+    #[arg(long, default_value = KWS_TOKENS)]
+    kws_tokens: String,
+
+    #[arg(long, default_value = KWS_KEYWORDS)]
+    kws_keywords_file: String,
 
     #[arg(long, default_value = "cpu")]
     provider: String,
@@ -85,6 +111,19 @@ fn setup_recognizer(args: &Args) -> OnlineRecognizer {
     config.decoding_method = Some("greedy_search".to_string());
 
     OnlineRecognizer::create(&config).expect("Failed to create OnlineRecognizer")
+}
+
+fn setup_keyword_spotter(args: &Args) -> KeywordSpotter {
+    let mut config = KeywordSpotterConfig::default();
+    config.model_config.transducer.encoder = Some(args.kws_encoder.clone());
+    config.model_config.transducer.decoder = Some(args.kws_decoder.clone());
+    config.model_config.transducer.joiner = Some(args.kws_joiner.clone());
+    config.model_config.tokens = Some(args.kws_tokens.clone());
+    config.model_config.provider = Some(args.provider.clone());
+    config.model_config.debug = args.debug;
+    config.keywords_file = Some(args.kws_keywords_file.clone());
+
+    KeywordSpotter::create(&config).expect("Failed to create KeywordSpotter")
 }
 
 fn build_input_stream(device: &cpal::Device, tx: mpsc::Sender<Vec<f32>>) -> Result<cpal::Stream> {
@@ -199,14 +238,19 @@ fn write_to_record(output_path: &str, text: &str) {
 
 fn run_recognition_loop(
     rx: mpsc::Receiver<Vec<f32>>,
+    kws: &KeywordSpotter,
     recognizer: &OnlineRecognizer,
-    stream: &mut sherpa_onnx::OnlineStream,
     chunk_size: usize,
     sample_rate: i32,
     output_path: &str,
 ) {
+    let kws_stream = kws.create_stream();
+    let mut asr_stream: Option<sherpa_onnx::OnlineStream> = None;
     let mut display = DisplayManager::new();
     let mut buffer = Vec::<f32>::new();
+    let mut kws_chunk_count: u64 = 0;
+
+    println!("Listening for keyword... Say \"你好，小猫\" to start recording.\n");
 
     loop {
         match rx.recv() {
@@ -221,32 +265,61 @@ fn run_recognition_loop(
 
         while buffer.len() >= chunk_size {
             let chunk: Vec<f32> = buffer.drain(..chunk_size).collect();
-            stream.accept_waveform(sample_rate, &chunk);
 
-            while recognizer.is_ready(stream) {
-                recognizer.decode(stream);
+            match asr_stream.as_mut() {
+                Some(asr) => {
+                    asr.accept_waveform(sample_rate, &chunk);
 
-                if let Some(result) = recognizer.get_result(stream) {
-                    let text = result.text;
-                    if !text.is_empty() {
-                        display.update_text(&text);
-                    }
-                }
+                    while recognizer.is_ready(asr) {
+                        recognizer.decode(asr);
 
-                if recognizer.is_endpoint(stream) {
-                    if let Some(result) = recognizer.get_result(stream) {
-                        let text = result.text;
-                        if !text.is_empty() {
-                            display.finalize_sentence();
-                            write_to_record(output_path, &text);
+                        if let Some(result) = recognizer.get_result(asr) {
+                            let text = result.text;
+                            if !text.is_empty() {
+                                display.update_text(&text);
+                            }
+                        }
+
+                        if recognizer.is_endpoint(asr) {
+                            if let Some(result) = recognizer.get_result(asr) {
+                                let text = result.text;
+                                if !text.is_empty() {
+                                    display.finalize_sentence();
+                                    write_to_record(output_path, &text);
+                                }
+                            }
+                            recognizer.reset(asr);
                         }
                     }
-                    recognizer.reset(stream);
+
+                    display.render();
+                }
+                None => {
+                    kws_stream.accept_waveform(sample_rate, &chunk);
+
+                    while kws.is_ready(&kws_stream) {
+                        kws.decode(&kws_stream);
+
+                        if let Some(result) = kws.get_result(&kws_stream) {
+                            if !result.keyword.is_empty() {
+                                println!(
+                                    "\n[KWS] Keyword detected: {}\n",
+                                    result.keyword
+                                );
+                                println!("Starting ASR recording...\n");
+                                asr_stream = Some(recognizer.create_stream());
+                                break;
+                            }
+                        }
+                    }
+
+                    kws_chunk_count += 1;
+                    if kws_chunk_count % 150 == 0 {
+                        kws.reset(&kws_stream);
+                    }
                 }
             }
         }
-
-        display.render();
     }
 }
 
@@ -259,22 +332,22 @@ fn main() -> Result<()> {
     let supported = device.default_input_config()?;
     let sample_rate = supported.sample_rate().0 as i32;
 
+    let kws = setup_keyword_spotter(&args);
     let recognizer = setup_recognizer(&args);
-    let mut stream = recognizer.create_stream();
 
     let (tx, rx) = mpsc::channel::<Vec<f32>>();
     let audio_stream = build_input_stream(&device, tx)?;
     audio_stream.play()?;
 
     println!(
-        "Streaming microphone ASR...\nRecording to: {}\nPress Ctrl+C to stop.",
+        "Streaming microphone ASR with KWS gate...\nRecording to: {}\nPress Ctrl+C to stop.",
         args.output
     );
 
     run_recognition_loop(
         rx,
+        &kws,
         &recognizer,
-        &mut stream,
         args.chunk_size,
         sample_rate,
         &args.output,
